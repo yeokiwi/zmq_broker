@@ -1,0 +1,217 @@
+# Elmo Platinum ZeroMQ broker and web dashboard
+
+A ZeroMQ **ROUTER** broker and a live web dashboard for the Circle sample
+[`sample/51-elmoplatinumzmq`](https://github.com/yeokiwi/circle/tree/claude/zeromq-ethercat-comm-y0ezlt/sample/51-elmoplatinumzmq).
+
+That sample runs on a Raspberry Pi: core 1 drives an Elmo Platinum servo over EtherCAT
+(raw SOEM, CiA 402), core 0 runs a minimal ZMTP 3.0 DEALER client which publishes a JSON
+status every 500 ms and accepts arm/disarm commands. The sample's README only offers a
+20-line stdin test broker; this is the other end done properly — the status is decoded,
+displayed and charted, and Start/Stop are available behind a confirmation step.
+
+```
+  Raspberry Pi (Circle)                          this repository
+ ┌──────────────────────┐                  ┌───────────────────────────┐
+ │ core 1: EtherCAT     │   eth0 ─ EtherCAT│                           │
+ │   SOEM + CiA 402     │──────────────────┼─▶ Elmo Platinum drive     │
+ │                      │                  └───────────────────────────┘
+ │ core 0: CZeroMQClient│   eth1 ─ TCP/IP   ┌──────────────────────────┐
+ │   ZMTP 3.0 DEALER    │◀─────────────────▶│ ROUTER  tcp://*:5555     │
+ └──────────────────────┘  status / command │   │                      │
+                                            │   ▼ DeviceRegistry       │
+                                            │   │                      │
+                                            │   ▼ FastAPI + WebSocket  │
+                                            │     http://127.0.0.1:8000│
+                                            └──────────────────────────┘
+```
+
+## Safety
+
+**`start` arms a live power stage.** The sample always writes a target velocity of 0, so no
+motion is ever commanded, but an armed drive ("Operation enabled") may hold position or
+resist being turned by hand. `stop` writes the plain DS402 Shutdown controlword (0x0006) —
+it is **not** the DS402 Quick Stop function, not ramped, and not safety-rated. Do not rely
+on it as an emergency stop.
+
+Consequently:
+
+* the HTTP server binds to **`127.0.0.1`** by default — pass `--http-host` deliberately if
+  you want the dashboard reachable from the network;
+* **Start** opens a confirmation dialog; **Stop** (the safe direction) sends immediately;
+* `--read-only` refuses every command server-side, turning the page into a pure display.
+
+## Install
+
+```sh
+pip install -e ".[dev]"        # or: pip install pyzmq fastapi "uvicorn[standard]"
+```
+
+Python 3.10 or newer.
+
+## Run
+
+```sh
+python -m zmq_broker -v
+```
+
+```
+ZeroMQ ROUTER  : tcp://*:5555
+Dashboard      : http://127.0.0.1:8000/
+```
+
+Then point the Raspberry Pi at it, via `cmdline.txt` on its SD card:
+
+```
+zmqbroker=192.168.1.10 zmqport=5555
+```
+
+(or change `ZMQ_BROKER_HOST_DEFAULT` / `ZMQ_BROKER_PORT_DEFAULT` in the sample's `kernel.h`).
+
+### Without hardware
+
+`tools/fake_device.py` is a DEALER that stands in for the Circle client — same framing, same
+23 status fields, same 500 ms cadence, and a real CiA 402 arm ladder with the statuswords
+from the sample's README transcript:
+
+```sh
+python tools/fake_device.py            # one device
+python tools/fake_device.py --count 3  # three
+python tools/fake_device.py --fault    # boots into Fault
+python tools/fake_device.py --no-slave # empty EtherCAT bus
+python tools/fake_device.py --drop 20  # reconnects every 20 s
+```
+
+### Options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--zmq-bind` | `tcp://*:5555` | endpoint the ROUTER binds to; the device connects here |
+| `--http-host` | `127.0.0.1` | address the dashboard listens on |
+| `--http-port` | `8000` | port of the dashboard |
+| `--read-only` | off | refuse every start/stop command |
+| `--status-interval` | `0.5` | must match `ZMQ_STATUS_INTERVAL_MS` in the sample's `kernel.h` |
+| `--stale-after` | 3 × interval | mark a device stale after this long without a status |
+| `--prune-after` | `120` | forget a silent device after this long |
+| `--history` | `600` | status samples kept per device for the chart |
+| `-v` / `-vv` | off | INFO / DEBUG logging |
+
+## The dashboard
+
+One card per connected device, updated over a WebSocket as status arrives:
+
+* CiA 402 drive state and EtherCAT master state as colour-coded pills, with an `ARMED` badge
+* statusword / controlword in hex, actual velocity, working counter, cycles, last error
+* a card greys out and its controls disable when the device stops reporting
+
+Selecting a card opens the detail panel:
+
+* a live chart of **velocity actual value (0x606C)** over the last 60 s, with a hover
+  crosshair and a table view of the underlying samples
+* the **statusword 0x6041** and **controlword 0x6040** bit grids, plus the broker's own
+  decode of the statusword — which flags a device whose reported `drivestate` string
+  disagrees with the statusword it sent in the same message
+* every field the device reported, plus the ZMTP identity and the log of commands sent
+* Start / Stop
+
+## The protocol
+
+The device is a ZMTP 3.0 DEALER (NULL mechanism) which **connects**; this broker is a ROUTER
+which **binds**. Two topics are multiplexed over that one connection, tagged by the first
+frame. At a ROUTER socket the peer's identity is prepended on receive and must be prepended
+on send:
+
+| Direction | Frames on the wire | Frames at this broker |
+|---|---|---|
+| device → broker | `["status", <JSON>]` | `[identity, b"status", <JSON>]` |
+| broker → device | `["command", <JSON>]` | `[identity, b"command", <JSON>]` |
+
+Command bodies are `{"cmd":"start"}` (arm) and `{"cmd":"stop"}` (disarm). The device's
+`HandleCommandMessage()` scans for the literal substring `"cmd"` and then for
+`"start"`/`"stop"`, so `zmq_broker.protocol.build_command()` emits them without whitespace.
+
+The status payload carries these 23 fields (`CZeroMQClient::BuildStatusJSON()`);
+`vendor`, `product`, `statusword` and `controlword` are decimal numbers on the wire and are
+rendered as hex by the dashboard:
+
+```json
+{"state":"OPERATIONAL","interface":"eth0","mac":"dc:a6:32:aa:bb:cc",
+ "linkspeed":"1000 Mbps full duplex","linkup":true,"slavefound":true,"slavename":"EPD",
+ "vendor":154,"product":1048578,"iselmoplatinum":true,
+ "drivestate":"Ready to switch on","statusword":561,"controlword":6,
+ "actualvelocity":0,"targetvelocity":0,"armed":false,
+ "wkc":3,"expectedwkc":3,"cycletime":4000,"cycles":12345,"wkcerrors":0,
+ "opseconds":10,"error":""}
+```
+
+`zmq_broker/protocol.py` mirrors the device side field for field, including
+`cia402_state_from_statusword()`, which is a transcription of the sample's
+`CElmoPlatinumCore1Master::DecodeStatusWord()`.
+
+Note that the device speaks a **hand-written** ZMTP implementation whose greeting, as its own
+README says, was checked against [RFC 23](https://rfc.zeromq.org/spec/23/) but never validated
+against a packet capture of a real libzmq peer. If the handshake misbehaves against your
+hardware, capture it and check it with Wireshark's ZMTP dissector — the fault is more likely
+there than here. PUB/SUB is not an option: the device implements the DEALER role only, with no
+SUBSCRIBE/CANCEL handling.
+
+## HTTP API
+
+| Route | Purpose |
+|---|---|
+| `GET /` | the dashboard |
+| `GET /api/config` | broker endpoint, read-only flag, timeouts, known status fields |
+| `GET /api/devices` | every connected device, decoded |
+| `GET /api/devices/{id}` | one device plus its status history |
+| `POST /api/devices/{id}/command` | body `{"cmd":"start"\|"stop"}` → 202, or 400 / 404 / 409 |
+| `WS /ws` | `snapshot`, then `update` per status, `tick` once a second, `device_gone` on prune |
+
+```sh
+curl -s localhost:8000/api/devices | python -m json.tool
+
+curl -sX POST localhost:8000/api/devices/<id>/command \
+     -H 'content-type: application/json' -d '{"cmd":"start"}'
+```
+
+A command returns **409** when the broker is read-only or when ZeroMQ cannot reach the peer.
+The ROUTER runs with `ROUTER_MANDATORY`, so a send to a device that has gone away raises
+`EHOSTUNREACH` rather than being silently dropped — the dashboard never reports a Stop as
+delivered when it was not.
+
+Devices are keyed by their ZMTP identity. The Circle client sends no `Identity` property, so
+libzmq assigns a fresh random one on every reconnect; the dashboard labels devices by the MAC
+address and interface they report, and the registry prunes identities that stop sending.
+
+## Tests
+
+```sh
+pytest -q
+```
+
+56 tests. `test_protocol.py` pins the wire format against the sample's own source (framing,
+command spelling, the statusword decode table, tolerance of malformed payloads);
+`test_registry.py` covers staleness, pruning and the bounded history; `test_end_to_end.py`
+runs the real ROUTER against a real DEALER and asserts the frames that cross between them,
+including one test that drives `tools/fake_device.py` through the full arm/disarm ladder.
+
+## Layout
+
+```
+zmq_broker/
+  protocol.py    wire format: framing, status parsing, CiA 402 decoding
+  registry.py    connected devices, staleness, pruning, history
+  router.py      the asyncio ROUTER loop; owns the socket exclusively
+  app.py         FastAPI: REST, WebSocket, static files
+  config.py      BrokerConfig
+  __main__.py    CLI
+  static/        the dashboard (no build step, no dependencies)
+tools/
+  fake_device.py device simulator
+tests/
+```
+
+The ROUTER socket is owned by exactly one asyncio task — ZeroMQ sockets are not shareable —
+and HTTP handlers reach it through an `asyncio.Queue`.
+
+## Licence
+
+GPL-3.0-or-later, matching Circle and the sample this talks to.

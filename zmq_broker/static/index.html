@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Elmo Platinum drives</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><text y='13' font-size='13'>⚙</text></svg>">
+</head>
+<body>
+
+<header class="topbar">
+  <h1>
+    Elmo Platinum drives
+    <span>ZeroMQ broker for Circle sample/51-elmoplatinumzmq</span>
+  </h1>
+
+  <div class="meta"><span class="key">ROUTER</span><span id="endpoint">…</span></div>
+  <div class="meta"><span class="key">devices</span><span id="device-count">0</span></div>
+  <span id="readonly-badge" class="badge-readonly" hidden>read-only</span>
+  <span id="link-state" class="link-state"><span class="dot"></span><span id="link-text">connecting…</span></span>
+</header>
+
+<main>
+  <div id="safety" class="notice safety" hidden>
+    <span class="icon" aria-hidden="true">⚠</span>
+    <div>
+      <strong>Start arms a live power stage.</strong>
+      The sample never commands a non-zero velocity, but an armed drive may hold
+      position or resist being turned by hand. Stop writes the DS402 Shutdown
+      controlword — it is not a safety-rated or ramped stop, and must not be used
+      as an emergency stop.
+    </div>
+  </div>
+
+  <div id="readonly-notice" class="notice" hidden>
+    <span class="icon" aria-hidden="true">🔒</span>
+    <div>The broker was started with <code>--read-only</code>. Start and Stop are disabled.</div>
+  </div>
+
+  <h2 class="section-title">Connected devices</h2>
+
+  <div id="empty" class="empty">
+    <p>No device has published a status message yet.</p>
+    <p>The Raspberry Pi connects to <code id="empty-endpoint">the ROUTER socket</code>
+       — check <code>zmqbroker=</code> and <code>zmqport=</code> in its <code>cmdline.txt</code>.</p>
+    <p>To try the dashboard without hardware, run <code>python tools/fake_device.py</code>.</p>
+  </div>
+
+  <div id="grid" class="grid"></div>
+
+  <section id="detail" class="detail" hidden aria-live="polite"></section>
+</main>
+
+<dialog id="confirm" class="confirm">
+  <form method="dialog">
+    <div class="confirm-head">
+      <span class="icon" aria-hidden="true">⚠</span>
+      <span id="confirm-title">Arm the drive?</span>
+    </div>
+    <div class="confirm-body" id="confirm-body"></div>
+    <div class="confirm-foot">
+      <button class="action" value="cancel">Cancel</button>
+      <button class="action arm" value="confirm" id="confirm-ok">Arm the drive</button>
+    </div>
+  </form>
+</dialog>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
