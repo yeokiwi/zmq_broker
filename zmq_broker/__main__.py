@@ -63,6 +63,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--history", type=int, default=600, dest="history_length",
         help="status samples kept per device for the charts (default: 600)",
     )
+    compat = parser.add_argument_group(
+        "Circle compatibility",
+        "The unpatched Circle client cannot receive a ZMTP frame that shares a "
+        "TCP segment with anything else (see the README). These control the "
+        "workaround; leave them alone unless the device runs the firmware fix.",
+    )
+    compat.add_argument(
+        "--compat-segmented", dest="compat_segmented", action="store_true", default=True,
+        help="one TCP segment per piece the device reads separately (default)",
+    )
+    compat.add_argument(
+        "--no-compat-segmented", dest="compat_segmented", action="store_false",
+        help="pack writes normally; only safe against a patched device or a "
+             "stream-based peer such as libzmq",
+    )
+    compat.add_argument(
+        "--compat-delay", type=float, default=0.002, metavar="SECONDS",
+        help="pause between those writes, so they cannot be coalesced "
+             "(default: 0.002)",
+    )
+
     parser.add_argument(
         "-v", "--verbose", action="count", default=0,
         help="-v for INFO, -vv for DEBUG logging",
@@ -98,12 +119,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         ),
         prune_after=args.prune_after,
         history_length=args.history_length,
+        compat_segmented=args.compat_segmented,
+        compat_delay=args.compat_delay,
     )
 
     print(f"ZeroMQ ROUTER  : {config.zmq_bind}", file=sys.stderr)
     print(f"Dashboard      : http://{config.http_host}:{config.http_port}/", file=sys.stderr)
     if config.read_only:
         print("Mode           : read-only, start/stop disabled", file=sys.stderr)
+    print(
+        "Circle compat  : "
+        + (f"segmented writes, {config.compat_delay * 1000:.0f} ms apart"
+           if config.compat_segmented else "off"),
+        file=sys.stderr,
+    )
 
     uvicorn.run(
         create_app(config),

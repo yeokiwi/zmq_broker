@@ -43,10 +43,13 @@ Consequently:
 ## Install
 
 ```sh
-pip install -e ".[dev]"        # or: pip install pyzmq fastapi "uvicorn[standard]"
+pip install -e ".[dev]"        # or: pip install fastapi "uvicorn[standard]"
 ```
 
-Python 3.10 or newer.
+Python 3.10 or newer. The broker speaks ZMTP itself (see
+[Talking to the unpatched firmware](#talking-to-the-unpatched-firmware)), so
+`libzmq`/`pyzmq` is only needed by the simulator and the tests, which the `dev`
+extra installs.
 
 ## Run
 
@@ -81,6 +84,16 @@ python tools/fake_device.py --no-slave # empty EtherCAT bus
 python tools/fake_device.py --drop 20  # reconnects every 20 s
 ```
 
+By default it uses `pyzmq`, which keeps the broker honest against a standard
+libzmq peer. `--circle-socket` swaps in `tools/circle_zmtp.py` instead: a
+raw-socket re-implementation of the firmware's own ZMTP client, **including the
+Circle receive behaviour described below**, so it fails exactly where the
+hardware fails.
+
+```sh
+python tools/fake_device.py --circle-socket
+```
+
 ### Options
 
 | Option | Default | Meaning |
@@ -93,7 +106,88 @@ python tools/fake_device.py --drop 20  # reconnects every 20 s
 | `--stale-after` | 3 × interval | mark a device stale after this long without a status |
 | `--prune-after` | `120` | forget a silent device after this long |
 | `--history` | `600` | status samples kept per device for the chart |
+| `--compat-segmented` / `--no-compat-segmented` | on | one TCP segment per piece the device reads separately — see below |
+| `--compat-delay` | `0.002` | seconds between those writes |
 | `-v` / `-vv` | off | INFO / DEBUG logging |
+
+## Talking to the unpatched firmware
+
+**An unpatched Circle device cannot handshake with a stock ZeroMQ broker.** It
+logs `ZMTP handshake with <host>:<port> failed` every five seconds and never
+connects. This broker works around it by default; the device-side fix is in
+[`docs/circle-zmtp-rx-buffer.patch`](docs/circle-zmtp-rx-buffer.patch).
+
+### What goes wrong
+
+Circle's `CSocket::Receive()` (`lib/net/socket.cpp`) is segment-oriented and
+lossy. It dequeues one whole net buffer, copies at most the caller's `nLength`
+bytes out of it, and then destroys it:
+
+```cpp
+int nResult = m_pTransportLayer->Receive (&pNetBuffer, nFlags, m_hConnection);
+if (nResult > 0) {
+    if (nLength < (unsigned) nResult)
+        nResult = nLength;                    // truncate to the caller's buffer
+    memcpy (pBuffer, pNetBuffer->GetPtr (), nResult);
+}
+delete pNetBuffer;                            // the rest of the segment is gone
+```
+
+`CTCPConnection` enqueues one entry per received TCP segment, so "one net
+buffer" is "one segment": asking for fewer bytes than the segment carries
+silently loses the remainder.
+
+The sample's `CZMTPConnection` reads its 64-byte greeting in one request and
+then every frame header **one byte at a time**. libzmq writes the tail of its
+greeting and the READY command back to back, so they share a segment — the
+greeting read takes its 54 bytes and discards the 43-byte READY, and the next
+one-byte read blocks until `HANDSHAKE_TIMEOUT_US` expires. Reproduce it in a
+terminal:
+
+```sh
+python tools/circle_zmtp.py --port 5599            # against a stock pyzmq ROUTER
+# discarding 43 byte(s) of a 97 byte chunk (asked for 54)
+# ZMTP handshake with 127.0.0.1:5599 failed after 5.0 s — no READY from the peer
+```
+
+### The broker's workaround
+
+With `--compat-segmented` (the default) the broker writes each piece the device
+reads separately — the greeting, the READY command, and every frame's flags
+byte, length byte and body — as its own `write()` with `TCP_NODELAY` set and a
+`--compat-delay` pause in between, so each lands in its own TCP segment. That is
+why the broker speaks ZMTP directly (`zmq_broker/zmtp_server.py`) instead of
+using `pyzmq`: libzmq gives no control over how it packs its writes.
+
+It is still ordinary ZMTP 3.0 — a stock `pyzmq` DEALER connects unchanged — and
+it costs a few milliseconds per command. The dashboard shows a `compat` chip in
+the header while it is on.
+
+The one case it cannot cover is TCP retransmission: if a segment is lost, the
+kernel may merge it with the next one when resending. On a quiet wired link that
+should not happen; if you see occasional dropped commands, patch the firmware.
+
+### The firmware fix
+
+`docs/circle-zmtp-rx-buffer.patch` gives `CZMTPConnection` a staging buffer, so
+the socket is always read with a buffer big enough for a whole segment and the
+bytes are handed out from there. `ReadBytes()` keeps `CSocket::Receive()`'s
+return convention, so it is a drop-in replacement at each call site.
+
+```sh
+cd /path/to/circle
+git apply /path/to/zmq_broker/docs/circle-zmtp-rx-buffer.patch
+cd sample/51-elmoplatinumzmq && make
+```
+
+With that flashed, the device interoperates with any ZeroMQ broker, and this one
+can be run with `--no-compat-segmented`. The patch's logic is exercised here
+without hardware — `tools/circle_zmtp.py --patched` applies the same staging
+buffer, and the tests check it against a broker that packs its writes:
+
+```sh
+python tools/circle_zmtp.py --port 5599 --patched   # connects in 2 ms
+```
 
 ## The dashboard
 
@@ -147,19 +241,18 @@ rendered as hex by the dashboard:
 `cia402_state_from_statusword()`, which is a transcription of the sample's
 `CElmoPlatinumCore1Master::DecodeStatusWord()`.
 
-Note that the device speaks a **hand-written** ZMTP implementation whose greeting, as its own
-README says, was checked against [RFC 23](https://rfc.zeromq.org/spec/23/) but never validated
-against a packet capture of a real libzmq peer. If the handshake misbehaves against your
-hardware, capture it and check it with Wireshark's ZMTP dissector — the fault is more likely
-there than here. PUB/SUB is not an option: the device implements the DEALER role only, with no
-SUBSCRIBE/CANCEL handling.
+The device speaks a **hand-written** ZMTP implementation. Its greeting and frame
+encoding turn out to be correct; what breaks against a stock broker is how it
+*reads* — see [Talking to the unpatched firmware](#talking-to-the-unpatched-firmware).
+PUB/SUB is not an option either: the device implements the DEALER role only,
+with no SUBSCRIBE/CANCEL handling.
 
 ## HTTP API
 
 | Route | Purpose |
 |---|---|
 | `GET /` | the dashboard |
-| `GET /api/config` | broker endpoint, read-only flag, timeouts, known status fields |
+| `GET /api/config` | broker endpoint, read-only and compat flags, timeouts, known status fields |
 | `GET /api/devices` | every connected device, decoded |
 | `GET /api/devices/{id}` | one device plus its status history |
 | `POST /api/devices/{id}/command` | body `{"cmd":"start"\|"stop"}` → 202, or 400 / 404 / 409 |
@@ -172,10 +265,10 @@ curl -sX POST localhost:8000/api/devices/<id>/command \
      -H 'content-type: application/json' -d '{"cmd":"start"}'
 ```
 
-A command returns **409** when the broker is read-only or when ZeroMQ cannot reach the peer.
-The ROUTER runs with `ROUTER_MANDATORY`, so a send to a device that has gone away raises
-`EHOSTUNREACH` rather than being silently dropped — the dashboard never reports a Stop as
-delivered when it was not.
+A command returns **409** when the broker is read-only or when the peer cannot be reached.
+A send to a device that has gone away raises `HostUnreachable` rather than being silently
+dropped — the same guarantee libzmq's `ROUTER_MANDATORY` gives — so the dashboard never
+reports a Stop as delivered when it was not.
 
 Devices are keyed by their ZMTP identity. The Circle client sends no `Identity` property, so
 libzmq assigns a fresh random one on every reconnect; the dashboard labels devices by the MAC
@@ -187,25 +280,34 @@ address and interface they report, and the registry prunes identities that stop 
 pytest -q
 ```
 
-56 tests. `test_protocol.py` pins the wire format against the sample's own source (framing,
+85 tests. `test_protocol.py` pins the wire format against the sample's own source (framing,
 command spelling, the statusword decode table, tolerance of malformed payloads);
 `test_registry.py` covers staleness, pruning and the bounded history; `test_end_to_end.py`
-runs the real ROUTER against a real DEALER and asserts the frames that cross between them,
+runs the broker against a real libzmq DEALER and asserts the frames that cross between them,
 including one test that drives `tools/fake_device.py` through the full arm/disarm ladder.
+
+`test_zmtp_server.py` covers the ZMTP implementation and, most importantly, the
+compatibility question from both ends: the same firmware-faithful client fails the handshake
+against a server with segmented writes off and connects with them on, and a client carrying the
+firmware patch connects either way.
 
 ## Layout
 
 ```
 zmq_broker/
   protocol.py    wire format: framing, status parsing, CiA 402 decoding
+  zmtp_server.py ZMTP 3.0 ROUTER over asyncio streams, with the compat writes
   registry.py    connected devices, staleness, pruning, history
-  router.py      the asyncio ROUTER loop; owns the socket exclusively
+  router.py      the asyncio receive/command loop; owns the server exclusively
   app.py         FastAPI: REST, WebSocket, static files
   config.py      BrokerConfig
   __main__.py    CLI
   static/        the dashboard (no build step, no dependencies)
 tools/
-  fake_device.py device simulator
+  fake_device.py device simulator, over pyzmq or the firmware's own client
+  circle_zmtp.py the firmware's ZMTP client, Circle receive behaviour included
+docs/
+  circle-zmtp-rx-buffer.patch   the device-side fix
 tests/
 ```
 

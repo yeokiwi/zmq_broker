@@ -1,8 +1,12 @@
 """The ZeroMQ ROUTER end of the connection to the Elmo/Circle devices.
 
-One asyncio task owns the socket exclusively - ZeroMQ sockets must not be
-shared between threads or tasks - and everything else talks to it through an
-``asyncio.Queue``.  The HTTP layer therefore never touches the socket itself.
+The ROUTER itself is :mod:`zmq_broker.zmtp_server` rather than libzmq: the
+Circle client cannot receive a frame that shares a TCP segment with anything
+else, and libzmq gives no control over how it packs its writes.  See that
+module for the full story.
+
+One asyncio task owns the server exclusively and everything else talks to it
+through an ``asyncio.Queue``, so the HTTP layer never touches it directly.
 """
 
 from __future__ import annotations
@@ -12,12 +16,10 @@ import logging
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
-import zmq
-import zmq.asyncio
-
 from . import protocol
 from .config import BrokerConfig
 from .registry import DeviceRegistry
+from .zmtp_server import HostUnreachable, ZMTPRouterServer
 
 logger = logging.getLogger(__name__)
 
@@ -42,13 +44,11 @@ class ElmoRouter:
             history_length=config.history_length,
         )
 
-        self._ctx: Optional[zmq.asyncio.Context] = None
-        self._socket: Optional[zmq.asyncio.Socket] = None
+        self._server: Optional[ZMTPRouterServer] = None
         self._tasks: List[asyncio.Task] = []
         # Created in start(), so that the queue binds to the running loop.
         self._outbox: Optional[asyncio.Queue] = None
         self._listeners: List[Listener] = []
-        self._bound_endpoint: Optional[str] = None
 
         #: Messages whose first frame was neither "status" nor a known topic.
         self.unknown_messages = 0
@@ -58,25 +58,14 @@ class ElmoRouter:
 
     async def start(self) -> None:
         self._outbox = asyncio.Queue()
-        self._ctx = zmq.asyncio.Context()
-        socket = self._ctx.socket(zmq.ROUTER)
 
-        # Without ROUTER_MANDATORY a send to a departed peer is dropped without
-        # a word, and the dashboard would report a Stop as delivered when it
-        # was not.  With it, send() raises EHOSTUNREACH instead.
-        socket.setsockopt(zmq.ROUTER_MANDATORY, 1)
-        socket.setsockopt(zmq.LINGER, 0)
-        # Detect a Pi that lost power or fell off the network, rather than
-        # holding the connection open forever.
-        socket.setsockopt(zmq.TCP_KEEPALIVE, 1)
-        socket.setsockopt(zmq.TCP_KEEPALIVE_IDLE, 30)
-        socket.setsockopt(zmq.TCP_KEEPALIVE_INTVL, 10)
+        self._server = ZMTPRouterServer(
+            self.config.zmq_bind,
+            compat_segmented=self.config.compat_segmented,
+            compat_delay=self.config.compat_delay,
+        )
+        await self._server.start()
 
-        socket.bind(self.config.zmq_bind)
-        self._socket = socket
-        self._bound_endpoint = socket.getsockopt_string(zmq.LAST_ENDPOINT)
-
-        logger.info("ROUTER listening on %s", self._bound_endpoint)
         if self.config.read_only:
             logger.info("read-only mode: start/stop commands are refused")
 
@@ -96,17 +85,14 @@ class ElmoRouter:
                 pass
         self._tasks = []
 
-        if self._socket is not None:
-            self._socket.close()
-            self._socket = None
-        if self._ctx is not None:
-            self._ctx.term()
-            self._ctx = None
+        if self._server is not None:
+            await self._server.stop()
+            self._server = None
 
     @property
     def endpoint(self) -> str:
         """The endpoint actually bound, with ``*``/port 0 resolved."""
-        return self._bound_endpoint or self.config.zmq_bind
+        return self._server.endpoint if self._server is not None else self.config.zmq_bind
 
     # -- listeners ---------------------------------------------------------
 
@@ -127,18 +113,13 @@ class ElmoRouter:
     # -- receiving ---------------------------------------------------------
 
     async def _receive_loop(self) -> None:
-        assert self._socket is not None
+        assert self._server is not None
 
         while True:
             try:
-                frames = await self._socket.recv_multipart()
+                frames = await self._server.recv_multipart()
             except asyncio.CancelledError:
                 raise
-            except zmq.ZMQError as exc:
-                if exc.errno == zmq.ETERM:
-                    return
-                logger.warning("receive failed: %s", exc)
-                continue
 
             try:
                 await self._handle(frames)
@@ -228,26 +209,20 @@ class ElmoRouter:
         )
 
     async def _send_loop(self) -> None:
-        assert self._socket is not None
+        assert self._server is not None
         assert self._outbox is not None
 
         while True:
             identity, cmd, done = await self._outbox.get()
 
             try:
-                await self._socket.send_multipart(
+                await self._server.send_multipart(
                     [identity, protocol.FRAME_COMMAND, protocol.build_command(cmd)]
                 )
-            except zmq.ZMQError as exc:
-                # EHOSTUNREACH means ROUTER_MANDATORY found no peer with that
-                # identity: the device reconnected (new identity) or went away.
-                reason = (
-                    "the device is no longer connected"
-                    if exc.errno == zmq.EHOSTUNREACH
-                    else f"ZeroMQ error: {exc}"
-                )
+            except HostUnreachable as exc:
+                # The device reconnected under a new identity, or went away.
                 if not done.done():
-                    done.set_exception(CommandRejected(reason))
+                    done.set_exception(CommandRejected(str(exc)))
             except Exception as exc:
                 if not done.done():
                     done.set_exception(CommandRejected(str(exc)))
@@ -282,6 +257,8 @@ class ElmoRouter:
         return {
             "endpoint": self.endpoint,
             "read_only": self.config.read_only,
+            "compat_segmented": self.config.compat_segmented,
+            "compat_delay": self.config.compat_delay,
             "status_interval": self.config.status_interval,
             "stale_after": self.config.stale_after,
             "prune_after": self.config.prune_after,

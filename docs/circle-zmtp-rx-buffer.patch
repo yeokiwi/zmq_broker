@@ -1,0 +1,182 @@
+Subject: [PATCH] 51-elmoplatinumzmq: stage ZMTP receives so no TCP segment is lost
+
+CZMTPConnection reads the ZMTP frame header one byte at a time, but
+CSocket::Receive() (lib/net/socket.cpp) is segment oriented: it dequeues one
+whole net buffer, copies at most the caller's nLength bytes out of it and then
+destroys it, so every byte past nLength is discarded.  CTCPConnection enqueues
+one entry per received TCP segment, so "one net buffer" is "one segment".
+
+A peer that packs its writes the way libzmq does therefore breaks the client.
+libzmq emits the tail of its greeting and the READY command back to back, they
+share one segment, and the sample's 64 byte greeting read swallows the READY.
+The next one byte read then blocks until HANDSHAKE_TIMEOUT_US expires and the
+device logs "ZMTP handshake with <host>:<port> failed", every five seconds,
+forever.  The same hazard applies to every frame received afterwards.
+
+Read the socket into a staging buffer big enough for a full segment and hand
+the bytes out from there.  ReadBytes() keeps the exact return convention of
+CSocket::Receive(), so this is a drop in replacement at each call site.
+
+Apply from the top of the Circle tree:
+
+    git apply docs/circle-zmtp-rx-buffer.patch
+
+then rebuild the sample (cd sample/51-elmoplatinumzmq && make) and reflash.
+With this applied the device interoperates with any ZeroMQ broker, and the
+Python broker can be run with --no-compat-segmented.
+
+---
+--- a/sample/51-elmoplatinumzmq/zmtp.h
++++ b/sample/51-elmoplatinumzmq/zmtp.h
+@@ -24,6 +24,13 @@
+ 
+ #define ZMTP_MAX_FRAMES		4	// max frames handled per multipart message
+ 
++// Size of the receive staging buffer. CSocket::Receive() returns one whole
++// TCP segment and discards whatever does not fit into the caller's buffer
++// (see lib/net/socket.cpp), so the socket is always read with a buffer big
++// enough for a full segment and the bytes are handed out from there. Must
++// be at least the MSS of the link (1460 bytes for a 1500 byte MTU).
++#define ZMTP_RX_STAGE_SIZE	2048
++
+ /// \brief Minimal ZMTP 3.0 (NULL security mechanism) client, DEALER socket type
+ ///
+ /// This implements just enough of the ZMTP 3.0 wire protocol (see RFC 23,
+@@ -76,6 +83,13 @@
+ 	boolean SendAll (const void *pBuffer, size_t nLength);
+ 	boolean ReceiveExact (void *pBuffer, size_t nLength);	// blocking, with timeout
+ 
++	// Drop-in replacement for m_pSocket->Receive(), which never loses the
++	// tail of a TCP segment. Same return convention: number of bytes read,
++	// 0 if nothing is available (bDontWait) or the timeout expired, < 0 on
++	// error.
++	int ReadBytes (void *pBuffer, size_t nLength, boolean bDontWait);
++	int FillStage (boolean bDontWait);	// refill m_RxStage from the socket
++
+ 	boolean SendFrame (const void *pBuffer, size_t nLength, boolean bMore, boolean bCommand);
+ 	boolean ReceiveFrameBlocking (u8 *pBuffer, size_t nBufferSize, size_t *pLength,
+ 				      boolean *pbCommand);	// used by Handshake() only
+@@ -85,6 +99,11 @@
+ private:
+ 	CSocket *m_pSocket;
+ 
++	// staging buffer for all socket reads, see ZMTP_RX_STAGE_SIZE above
++	u8	 m_RxStage[ZMTP_RX_STAGE_SIZE];
++	unsigned m_nStageHead;
++	unsigned m_nStageTail;
++
+ 	enum TRxPhase { RxPhaseFlags, RxPhaseLenShort, RxPhaseLenLong, RxPhaseBody };
+ 
+ 	TRxPhase m_RxPhase;
+--- a/sample/51-elmoplatinumzmq/zmtp.cpp
++++ b/sample/51-elmoplatinumzmq/zmtp.cpp
+@@ -39,6 +39,8 @@
+ 	m_nRxBodyLen (0),
+ 	m_pRxBody (0),
+ 	m_nRxBodyGot (0),
++	m_nStageHead (0),
++	m_nStageTail (0),
+ 	m_nPendingFrames (0)
+ {
+ 	assert (m_pSocket != 0);
+@@ -192,7 +194,7 @@
+ 		switch (m_RxPhase)
+ 		{
+ 		case RxPhaseFlags: {
+-			int nResult = m_pSocket->Receive (&m_RxFlags, 1, MSG_DONTWAIT);
++			int nResult = ReadBytes (&m_RxFlags, 1, TRUE);
+ 			if (nResult == 0)
+ 			{
+ 				return 0;
+@@ -207,7 +209,7 @@
+ 			} break;
+ 
+ 		case RxPhaseLenShort: {
+-			int nResult = m_pSocket->Receive (&m_RxLenBuf[0], 1, MSG_DONTWAIT);
++			int nResult = ReadBytes (&m_RxLenBuf[0], 1, TRUE);
+ 			if (nResult == 0)
+ 			{
+ 				return 0;
+@@ -226,8 +228,8 @@
+ 			} break;
+ 
+ 		case RxPhaseLenLong: {
+-			int nResult = m_pSocket->Receive (&m_RxLenBuf[m_nRxLenGot],
+-							  8 - m_nRxLenGot, MSG_DONTWAIT);
++			int nResult = ReadBytes (&m_RxLenBuf[m_nRxLenGot],
++						 8 - m_nRxLenGot, TRUE);
+ 			if (nResult == 0)
+ 			{
+ 				return 0;
+@@ -258,8 +260,8 @@
+ 		case RxPhaseBody: {
+ 			if (m_nRxBodyGot < m_nRxBodyLen)
+ 			{
+-				int nResult = m_pSocket->Receive (m_pRxBody + m_nRxBodyGot,
+-					(unsigned) (m_nRxBodyLen - m_nRxBodyGot), MSG_DONTWAIT);
++				int nResult = ReadBytes (m_pRxBody + m_nRxBodyGot,
++					(size_t) (m_nRxBodyLen - m_nRxBodyGot), TRUE);
+ 				if (nResult == 0)
+ 				{
+ 					return 0;
+@@ -341,6 +343,51 @@
+ 	m_RxPhase = RxPhaseBody;
+ }
+ 
++int CZMTPConnection::FillStage (boolean bDontWait)
++{
++	assert (m_pSocket != 0);
++	assert (m_nStageHead == m_nStageTail);	// only refill once drained
++
++	m_nStageHead = 0;
++	m_nStageTail = 0;
++
++	// The whole point of this method: the socket is read with a buffer big
++	// enough for an entire TCP segment, so CSocket::Receive() never has to
++	// throw a tail away.
++	int nResult = m_pSocket->Receive (m_RxStage, sizeof m_RxStage,
++					  bDontWait ? MSG_DONTWAIT : 0);
++	if (nResult <= 0)
++	{
++		return nResult;
++	}
++
++	m_nStageTail = (unsigned) nResult;
++
++	return nResult;
++}
++
++int CZMTPConnection::ReadBytes (void *pBuffer, size_t nLength, boolean bDontWait)
++{
++	assert (pBuffer != 0);
++
++	if (m_nStageHead == m_nStageTail)
++	{
++		int nResult = FillStage (bDontWait);
++		if (nResult <= 0)
++		{
++			return nResult;
++		}
++	}
++
++	size_t nAvailable = m_nStageTail - m_nStageHead;
++	size_t nCopy = nLength < nAvailable ? nLength : nAvailable;
++
++	memcpy (pBuffer, &m_RxStage[m_nStageHead], nCopy);
++	m_nStageHead += (unsigned) nCopy;
++
++	return (int) nCopy;
++}
++
+ boolean CZMTPConnection::SendAll (const void *pBuffer, size_t nLength)
+ {
+ 	const u8 *p = (const u8 *) pBuffer;
+@@ -366,7 +413,7 @@
+ 
+ 	while (nLength > 0)
+ 	{
+-		int nResult = m_pSocket->Receive (p, (unsigned) nLength, 0);
++		int nResult = ReadBytes (p, nLength, FALSE);
+ 		if (nResult <= 0)
+ 		{
+ 			return FALSE;		// error, timeout or peer closed

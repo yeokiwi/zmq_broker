@@ -43,3 +43,18 @@ class BrokerConfig:
     #: Interval of the status messages the device is expected to send.  Only
     #: used to describe the expected cadence to the dashboard.
     status_interval: float = DEFAULT_STATUS_INTERVAL
+
+    #: Put every piece the Circle client reads with a separate ``Receive()``
+    #: call - the greeting, the READY command, and each frame's flags byte,
+    #: length byte and body - into its own TCP segment.
+    #:
+    #: Circle's ``CSocket::Receive()`` discards the rest of a segment when the
+    #: caller asks for fewer bytes than it carries, so an unpatched device
+    #: cannot handshake with a broker that packs its writes the way libzmq
+    #: does.  This costs a few milliseconds per command and is invisible to a
+    #: normal stream-based peer, so it is on by default.  Turn it off once the
+    #: device runs the fix in docs/circle-zmtp-rx-buffer.patch.
+    compat_segmented: bool = True
+
+    #: Seconds to wait between those writes, so the sender cannot coalesce them.
+    compat_delay: float = 0.002

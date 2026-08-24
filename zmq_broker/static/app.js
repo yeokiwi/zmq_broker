@@ -34,6 +34,7 @@ const el = {
   deviceCount: document.getElementById('device-count'),
   linkState: document.getElementById('link-state'),
   linkText: document.getElementById('link-text'),
+  compatBadge: document.getElementById('compat-badge'),
   readonlyBadge: document.getElementById('readonly-badge'),
   readonlyNotice: document.getElementById('readonly-notice'),
   safety: document.getElementById('safety'),
@@ -829,6 +830,7 @@ function applyConfig(config) {
   state.config = config;
   el.endpoint.textContent = config.endpoint || '—';
   el.emptyEndpoint.textContent = config.endpoint || 'the ROUTER socket';
+  el.compatBadge.hidden = !config.compat_segmented;
   el.readonlyBadge.hidden = !config.read_only;
   el.readonlyNotice.hidden = !config.read_only;
   el.safety.hidden = Boolean(config.read_only);

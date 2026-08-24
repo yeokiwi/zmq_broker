@@ -14,11 +14,19 @@ transcript, so the dashboard shows exactly what real hardware would produce:
     Switched on         0x0233   controlword Switch On        0x0007
     Operation enabled   0x0237   controlword Enable Operation 0x000F
 
+By default the transport is ``pyzmq``, which keeps the broker honest against a
+standard libzmq peer. ``--circle-socket`` swaps in ``tools/circle_zmtp.py``
+instead: a raw-socket re-implementation of the sample's own ZMTP client,
+including the Circle socket behaviour that makes an unpatched device fail the
+handshake against a broker which packs its writes the way libzmq does. Use it to
+check that the broker's compatibility mode really works.
+
 Usage:
     python tools/fake_device.py                       # one device on :5555
     python tools/fake_device.py --count 3             # three devices
     python tools/fake_device.py --fault               # start out in Fault
     python tools/fake_device.py --drop 20             # disconnect every 20 s
+    python tools/fake_device.py --circle-socket       # speak like the firmware
 """
 
 from __future__ import annotations
@@ -39,6 +47,12 @@ import zmq
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from zmq_broker import protocol  # noqa: E402
+
+from circle_zmtp import (  # noqa: E402
+    ConnectionLost,
+    HandshakeFailed,
+    connect as circle_connect,
+)
 
 logger = logging.getLogger("fake-device")
 
@@ -217,6 +231,81 @@ def run_device(endpoint: str, index: int = 0, interval: float = 0.5,
     ctx.term()
 
 
+def run_circle_device(endpoint: str, index: int = 0, interval: float = 0.5,
+                      cycle_time_us: int = 4000, faulted: bool = False,
+                      slave: bool = True, drop_after: Optional[float] = None,
+                      stop_event: Optional[threading.Event] = None) -> None:
+    """Same device, but speaking the firmware's own ZMTP client.
+
+    This is the transport that reproduces the reported hardware failure: against
+    a broker without segmented writes the handshake times out exactly as the Pi
+    reports it.
+    """
+    stop_event = stop_event or threading.Event()
+
+    host, port = endpoint.rsplit("://", 1)[-1].rsplit(":", 1)
+    port = int(port)
+
+    while not stop_event.is_set():
+        drive = FakeDrive(faulted=faulted, slave=slave)
+
+        try:
+            connection = circle_connect(host, port)
+        except HandshakeFailed as exc:
+            logger.warning("device %d: ZMTP handshake with %s:%u failed - %s",
+                           index, host, port, exc)
+            stop_event.wait(5.0)          # RECONNECT_DELAY_MS
+            continue
+        except OSError as exc:
+            logger.warning("device %d: cannot connect to %s:%u - %s",
+                           index, host, port, exc)
+            stop_event.wait(5.0)
+            continue
+
+        logger.info("device %d connected to %s:%u (Circle transport)", index, host, port)
+
+        connected_at = time.time()
+        next_status = time.time()
+
+        try:
+            while not stop_event.is_set():
+                frames = connection.receive_message(timeout=0.02)
+                if frames and len(frames) >= 2 and frames[0] == protocol.FRAME_COMMAND:
+                    try:
+                        body = json.loads(frames[1].decode("utf-8"))
+                    except ValueError:
+                        logger.warning("Ignoring unrecognized command")
+                        body = {}
+                    cmd = str(body.get("cmd", "")).lower()
+                    if cmd in protocol.COMMANDS:
+                        drive.handle(cmd)
+                    elif body:
+                        logger.warning("Ignoring unrecognized command")
+
+                now = time.time()
+                if now >= next_status:
+                    next_status = now + interval
+                    drive.step()
+                    payload = json.dumps(
+                        build_status(drive, index, cycle_time_us),
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                    connection.send_message([protocol.FRAME_STATUS, payload])
+
+                if drop_after is not None and now - connected_at >= drop_after:
+                    logger.info("device %d dropping the connection", index)
+                    break
+        except (ConnectionLost, OSError) as exc:
+            logger.warning("device %d: connection lost - %s", index, exc)
+        finally:
+            connection._socket.close()
+
+        if drop_after is None and stop_event.is_set():
+            break
+
+        stop_event.wait(2.0)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -235,6 +324,10 @@ def main(argv=None) -> int:
     parser.add_argument("--drop", type=float, default=None, metavar="SECONDS",
                         help="disconnect and reconnect every SECONDS, to "
                              "exercise the broker's staleness handling")
+    parser.add_argument("--circle-socket", action="store_true",
+                        help="speak the firmware's own ZMTP client over a raw "
+                             "socket, including Circle's truncating receive, "
+                             "instead of pyzmq")
     parser.add_argument("-q", "--quiet", action="store_true")
     args = parser.parse_args(argv)
 
@@ -245,9 +338,10 @@ def main(argv=None) -> int:
     )
 
     stop_event = threading.Event()
+    runner = run_circle_device if args.circle_socket else run_device
     threads = [
         threading.Thread(
-            target=run_device,
+            target=runner,
             kwargs=dict(
                 endpoint=args.connect, index=i, interval=args.interval,
                 cycle_time_us=args.cycle_time_us, faulted=args.fault,
